@@ -1,0 +1,7 @@
+# generated models (gen_models.py) and build outputs
+models/
+tp2/build/
+ane_api_dump
+ane_chain_probe
+ane_dispatch_bench
+ane_launch_bench
