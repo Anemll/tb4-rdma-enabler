@@ -1,9 +1,29 @@
 # RDMA Enabler for Thunderbolt 4 Macs
 
-Apple only officially supports [RDMA over Thunderbolt 5](https://developer.apple.com/documentation/technotes/tn3205-low-latency-communication-with-rdma-over-thunderbolt), which is available on some Pro/Max/Ultra variants of Apple silicon. The functionality is physically present on the Thunderbolt 4 controller but is intentionally disabled in AppleThunderboltRDMA.kext. This repo explains how to enable RDMA on those Macs at 40Gbps. Tested on macOS 27.2.
+> [!NOTE]
+> **This is a fork of [zhaofengli/tb4-rdma-enabler](https://github.com/zhaofengli/tb4-rdma-enabler) by
+> [Zhaofeng Li](https://github.com/zhaofengli).** The kext (`RDMAEnabler.cpp`), the method, the original guide and the
+> [Explanation](#explanation) below are his work. The kext keeps its bundle ID, `li.zhaofeng.RDMAEnabler`.
+>
+> This fork adds:
+> - [`rdma-setup.sh`](#quick-install-rdma-setupsh), a one-shot installer: it fetches the KDK, extracts the Apple RDMA
+>   kexts, builds the AuxKC, and can verify and uninstall;
+> - corrected recoveryOS steps (Startup Security Utility has no Permissive option on Apple silicon), suggested minimal
+>   SIP changes (`--without kext`, plus `--without fs` for GPU access to the ANE's weights), and notes for macOS 27.3
+>   and for macOS updates;
+> - [notes on Apple's RDMA verbs](#notes-for-rdma-programmers) found while writing code against it;
+> - [Neural Engine benchmarks over RDMA](#benchmarks-ane-tensor-parallel-over-rdma) in `bench/`, including a
+>   tensor-parallel (TP=2) MLP split across two Macs.
+
+Apple only officially supports [RDMA over Thunderbolt 5](https://developer.apple.com/documentation/technotes/tn3205-low-latency-communication-with-rdma-over-thunderbolt), which is available on some Pro/Max/Ultra variants of Apple silicon. The functionality is physically present on the Thunderbolt 4 controller but is intentionally disabled in AppleThunderboltRDMA.kext. This repo explains how to enable RDMA on those Macs at 40Gbps.
+
+Tested on macOS 27.2 (upstream). This fork was tested **on Apple M6 Macs only** (Mac18,5, two Macs joined by one
+Thunderbolt 4 cable), on several macOS builds. Earlier builds had inconsistent Neural Engine hangs with the RDMA kexts
+loaded, so check [Tested configurations](#tested-configurations) before relying on the ANE.
 
 > [!WARNING]
-> This is unsupported and will weaken the security of your system!
+> This is unsupported and will weaken the security of your system! **For research purposes only.** The
+> benchmarks in `bench/` also use private, undocumented Apple interfaces that can change or break with any macOS update.
 
 ## Prerequisites
 
@@ -26,14 +46,72 @@ $ xcode-select -p
 /Applications/Xcode.app/Contents/Developer
 ```
 
-If not, the following needs to be done in recoveryOS:
+If not, the following needs to be done in recoveryOS, in this order:
 
-1. Enter recoveryOS: Power off Mac > Press and hold the power button > Options
-2. Allow unsigned kernel extensions: Utilities > Terminal > `csrutil enable --without kext`
-3. Enable kernel extensions: Utilities > Startup Security Utility
-    - Make sure "Permissive Security" is selected
-    - Check "Allow user management of kernel extensions from identified developers"
-4. Enable RDMA: Utilities > Terminal > `rdma_ctl enable`
+1. **Enter recoveryOS.** Power off the Mac, then press and **hold** the power button until "Options" appears, and
+   click Continue. A double press starts fallback recoveryOS instead, where `csrutil` cannot make these changes.
+2. **Utilities > Startup Security Utility.** Select the startup disk, then Security Policy:
+    - choose **Reduced Security**;
+    - check **"Allow user management of kernel extensions from identified developers"**.
+
+   On Apple silicon this utility only offers Full and Reduced. Permissive is set by the next step.
+3. **Utilities > Terminal:** turn off only the parts of SIP you need (see the table below):
+   ```bash
+   csrutil enable --without kext                # RDMA only
+   csrutil enable --without kext --without fs   # RDMA + GPU access to the ANE's weights (this fork's setup)
+   ```
+   Changing SIP this way is also what switches the security mode to **Permissive**. `csrutil` warns that this is an
+   unsupported configuration, which is expected.
+4. **Utilities > Terminal:** `rdma_ctl enable`.
+5. **Restart without reopening Startup Security Utility.** Changing the policy there afterwards can undo step 3.
+
+Suggested minimal SIP changes. Everything not listed stays on, including the sealed system volume.
+
+| Command (recoveryOS Terminal) | Turns off | Use it for |
+|---|---|---|
+| `csrutil enable --without kext` | kext signing | RDMAEnabler and the ad-hoc-signed Apple RDMA kexts. This is the minimum. |
+| `csrutil enable --without kext --without fs` | kext signing, filesystem protections | The above, plus GPU access to the ANE's weights. aned keeps the compiled ANE programs and their weights in `/Library/Caches/com.apple.aned`, which is protected by `com.apple.rootless` and the `datavault` flag. `--without fs` lifts both. The folder is owned by root, so you may still need `sudo`. |
+| `csrutil disable` | all of SIP | Not needed. |
+
+Both Macs in this fork run the second line. Their `csrutil status` shows `Kext Signing`, `Filesystem Protections` and
+`Kernel Integrity Protections` disabled, and everything else enabled.
+
+## Quick install (`rdma-setup.sh`)
+
+After the recoveryOS steps above:
+
+```bash
+sudo ./rdma-setup.sh install                   # downloads the KDK for this build if needed (~1.2 GB)
+sudo ./rdma-setup.sh install --kdk-dmg PATH    # ... or use a KDK .dmg you already downloaded
+```
+
+Then click **Allow** in System Settings > Privacy & Security > Security (there is no time limit) and reboot. Check
+the result with:
+
+```bash
+./rdma-setup.sh verify
+sudo ./rdma-setup.sh uninstall                 # removes all three kexts and rebuilds the AuxKC
+```
+
+What `install` does:
+
+- **Preflight.** Checks the security mode, kext policy and SIP. If anything is missing, it prints only the
+  recoveryOS steps still needed and changes nothing.
+- **RDMAEnabler.** Builds it and installs it in `/Library/Extensions`.
+- **AppleThunderboltRDMA and IORDMAFamily.** Skipped if the boot kernelcache already has them. Otherwise it
+  downloads the KDK for the running build from [dortania/KdkSupportPkg](https://github.com/dortania/KdkSupportPkg),
+  checks its SHA-256 and that the package is signed by Apple, extracts the two kexts, marks them `Auxiliary` and
+  ad-hoc signs them. This is step 2 of the guide below. It records which build the kexts came from, so after a macOS
+  update it extracts them again.
+- **AuxKC.** Queues the auxiliary kernel collection with `kmutil load`, which leaves the approval waiting in System
+  Settings. `kmutil rebuild` waits only 60 seconds and is easy to miss.
+
+`verify` lists:
+- the kexts in the booted auxiliary collection (all three should be there);
+- the loaded RDMA kexts;
+- this boot's RDMAEnabler log;
+- the Thunderbolt ports' "Supported Link Speed" (12 = TB4 only, 14 = patched);
+- the RDMA devices.
 
 ## Guide
 
@@ -58,7 +136,7 @@ Error: Unable to resolve dependencies: 'li.zhaofeng.RDMAEnabler' names a depende
 
 ### 2. (Certain Macs Only) Install AppleThunderboltRDMA and IORDMAFamily
 
-Some TB4 Macs (e.g., M4 Mac mini) don't ship AppleThunderboltRDMA or IORDMAFamily in the kernelcache, so you will need to pull them from a KDK:
+Some TB4 Macs (e.g., M4 Mac mini, and the M6 Mac18,5 used for this fork) don't ship AppleThunderboltRDMA or IORDMAFamily in the kernelcache, so you will need to pull them from a KDK:
 
 ```bash
 # Check whether AppleThunderboltRDMA or IORDMAFamily are in the BootKC
@@ -79,9 +157,11 @@ sudo plutil -replace OSBundleRequired -string Auxiliary /Library/Extensions/IORD
 sudo codesign -f -s - /Library/Extensions/AppleThunderboltRDMA.kext /Library/Extensions/IORDMAFamily.kext
 ```
 
+The KDK must match the running build exactly (`sw_vers -buildVersion`). Kexts from another build go stale.
+
 ### 3. Rebuild AuxKC and reboot
 
-Note that if you skipped step 3, only `li.zhaofeng.RDMAEnabler` will listed.
+Note that if you skipped step 2, only `li.zhaofeng.RDMAEnabler` will be listed.
 
 ```console
 $ sudo kmutil rebuild
@@ -94,9 +174,19 @@ Requesting user approval (times out in 60 seconds)...
 A system reboot is required for the operation to take effect
 ```
 
+`kmutil rebuild` gives you 60 seconds to approve. If it times out, use this instead. It leaves an **Allow** waiting
+in System Settings > Privacy & Security with no time limit ("not approved to load" is the expected output):
+
+```bash
+sudo kmutil load -p /Library/Extensions/RDMAEnabler.kext -r /Library/Extensions
+```
+
+On recent macOS the booted AuxKC lives in Preboot, so `/Library/KernelCollections/AuxiliaryKernelExtensions.kc` may
+not exist. `kmutil inspect` shows the collection that actually booted.
+
 ### 4. Verify
 
-Connect a Thunderbolt 5 cable between two Macs. `ibv_devinfo -v` will report the unconnected ports as having `8X` and `10.0 Gbps`, but the connected ones will correctly report 40Gbps:
+Connect a Thunderbolt 5 cable between two Macs (a Thunderbolt 4 cable works too). `ibv_devinfo -v` will report the unconnected ports as having `8X` and `10.0 Gbps`, but the connected ones will correctly report 40Gbps:
 
 ```console
 $ ibv_devinfo -v | grep -E "hca_id|state|active_width|active_speed"
@@ -172,6 +262,80 @@ $ ibv_uc_pingpong -d rdma_en1 'fe80::8ad:a6c6:6857:65f6%bridge0' --size=4190208 
 512 iters in 0.47 seconds = 920.83 usec/iter
 ```
 
+**This fork's two TB4 Macs (M6 to M6, macOS 27.3).** These are both TB4 Macs, so both need all three kexts. They
+used a static IPv4 address on each Thunderbolt interface instead of the bridge, and gave the same speeds: 5.41 µs per
+iteration at 128 B, and 37.4 Gbit/s at 4 MB with rx-depth 1. The peer is given as an IPv4 address:
+
+```bash
+ibv_uc_pingpong -d rdma_en2 --size=128 --iters=1000000                 # server
+ibv_uc_pingpong -d rdma_en3 10.1.12.62 --size=128 --iters=1000000      # client
+```
+
+## After a macOS update
+
+A macOS update rebuilds the auxiliary collection from the Apple kexts already staged in `/Library/Extensions`, which
+are now from the old build, and leaves RDMAEnabler out. RDMA is then gone after the update even though the files are
+still there. To restore it:
+
+1. Get a KDK for the new build. `rdma-setup.sh` downloads it from dortania/KdkSupportPkg when one is published.
+   Otherwise download it from developer.apple.com and pass `--kdk-dmg`.
+2. Run `sudo ./rdma-setup.sh install`. It sees that the staged kexts are from another build and extracts new ones.
+3. Click Allow, reboot, and run `./rdma-setup.sh verify`.
+
+## Tested configurations
+
+**Hardware: Apple M6 only** (Mac18,5, Thunderbolt 4). Other TB4 Macs are untested with this fork. The "ANE" column
+shows how the Neural Engine behaved while the RDMA kexts were loaded:
+
+| macOS | Build | Mac | RDMA | ANE with the RDMA kexts loaded |
+|---|---|---|---|---|
+| 27.2 | 26B123 | m6 | works (37.4 Gbit/s) | **Inconsistent.** Fine at first. From the day after the install, every bonded Core AI program hung. Unloading RDMAEnabler cleared it without a reboot. |
+| 27.3 | 26C5035r | m6 | kexts load | **Hung again** after reboots. Unloading RDMAEnabler no longer cleared it; only a boot without the RDMA kexts did. |
+| 27.2.1 | 26B131 | m6b | works | **Every Core AI ANE call hung,** also right after a fresh boot. CoreML and the private ANE API worked at the same time. |
+| 27.3 | **26C5047e** | m6, m6b | works: 5.41 µs at 128 B, 37.4 Gbit/s | **No hang.** Core AI, CoreML and the private ANE API all ran with all three kexts loaded and RDMA active, including every TP2 test (25-26 Nov 2026). |
+
+Use 26C5047e or later. On 26B123 the hang began about a day after the install, so a clean first run proves little.
+After every macOS update, run something on the ANE before relying on it.
+
+**The hang.** A Core AI call waits 100 s and fails with
+`ANEProgramProcessRequestDirect() status=0xf statusType=0x9: Request cancelled`, and the kernel logs
+`waitForSynchronousCompletion: SyncRequest timed out after 100000 ms`. To check for it:
+
+```bash
+log show --last 10m --predicate 'process == "kernel"' | grep -c "SyncRequest timed out"
+```
+
+Kernel lines about "fast retry" or "not able to select correct variant" are routine and are not a sign of the hang.
+
+## Notes for RDMA programmers
+
+These are behaviours of Apple's `librdma` (unreliable-connected queue pairs) over the TB4 ports, found while writing
+[`bench/tp2/tp2_mlp.c`](bench/tp2/tp2_mlp.c):
+
+- **4 MiB receive limit.** `QP -> RTR` fails with `-12` (ENOMEM) once the posted receive buffers total 4 MiB or more.
+  3.5 MiB works. `ibv_uc_pingpong`'s 4,190,208-byte test is just under the limit.
+- **Exact-size receives.** A UC receive completes with `local length error` unless the message exactly fills the
+  posted buffer. Use one QP per message size, with receives posted at exactly that size.
+- **Path MTU.** 1024 (`ibv_uc_pingpong`'s default) was used. The port reports `active_mtu` 4096, which was not tested.
+- **[JACCL](https://github.com/ml-explore/mlx)** (MLX's RDMA collectives, `libjaccl.dylib` in the MLX wheel) works over
+  these ports. `all_sum` of a 10 KB fp16 vector (one token at hidden size 5120) takes about 12.5 µs.
+
+## Benchmarks: ANE tensor parallel over RDMA
+
+[`bench/tp2/TP2_RESULTS.md`](bench/tp2/TP2_RESULTS.md) splits one transformer MLP across the Neural Engines of two M6
+Macs: each Mac runs half, and the halves are summed over RDMA. Speedup is the full MLP on one Mac divided by one TP2
+step:
+
+| MLP (one layer) | Weights | T=1 (decode) | T=64 |
+|---|---|---|---|
+| Llama-3-8B size, fp16 | 352 MB | 1.80x | 1.64x |
+| Qwen3.8-27B size, fp16 | 535 MB | 1.87x | 2.27x |
+| Qwen3.8-27B size, VQ3 (2x64 + pcs) | 100 MB | 1.56-1.58x | 1.78-1.79x |
+
+The all-reduce of one token takes 12-26 µs, which is 1-5% of a step. The limit is the ANE's fixed per-call cost
+(launch about 62 µs on one ANE, more if bonded across both). The same folder has the measurements behind that
+decomposition, and `bench/ane_*.m` are the probes used for the private AppleNeuralEngine API.
+
 ## Explanation
 
 AppleThunderboltRDMA effectively does the following check on the "Supported Link Speed" property and bails if the port does not support Gen4/80Gbps:
@@ -208,3 +372,19 @@ bool AppleThunderboltRDMAPort::start(IOService *provider)
 ```
 
 Instead of patching AppleThunderboltRDMA itself, I made a simple kext, RDMAEnabler, to set the "Supported Link Speed" property and re-trigger AppleThunderboltRDMA initialization.
+
+## Credits
+
+- **[Zhaofeng Li](https://github.com/zhaofengli):** RDMAEnabler, the method, and the original guide and explanation
+  ([upstream](https://github.com/zhaofengli/tb4-rdma-enabler)).
+- **[dortania/KdkSupportPkg](https://github.com/dortania/KdkSupportPkg):** the KDK mirror `rdma-setup.sh` downloads
+  from.
+- **[MLX](https://github.com/ml-explore/mlx) (JACCL)** and **[ANEMLL forge](https://github.com/Anemll/anemll-forge)**
+  (the Core AI bridge and VQ formats): both used by `bench/tp2`.
+
+## License
+
+Research purposes only. The fork's own files are under the MIT License: `rdma-setup.sh`, everything in `bench/`, and
+the fork's additions to this README. See [LICENSE](LICENSE). Upstream ships without a license file, so the upstream
+files (`RDMAEnabler.cpp`, `Info.plist`, `Makefile` and the original README text) keep their author's copyright and
+are not covered by it.
