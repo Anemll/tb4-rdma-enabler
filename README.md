@@ -18,8 +18,9 @@
 Apple only officially supports [RDMA over Thunderbolt 5](https://developer.apple.com/documentation/technotes/tn3205-low-latency-communication-with-rdma-over-thunderbolt), which is available on some Pro/Max/Ultra variants of Apple silicon. The functionality is physically present on the Thunderbolt 4 controller but is intentionally disabled in AppleThunderboltRDMA.kext. This repo explains how to enable RDMA on those Macs at 40Gbps.
 
 Tested on macOS 27.2 (upstream). This fork was tested **on Apple M6 Macs only** (Mac18,5, two Macs joined by one
-Thunderbolt 4 cable), on several macOS builds. Earlier builds had inconsistent Neural Engine hangs with the RDMA kexts
-loaded, so check [Tested configurations](#tested-configurations) before relying on the ANE.
+Thunderbolt 4 cable), on several macOS builds. The Neural Engine hangs seen during testing turned out to be an Apple
+bug in bonded-only Core AI models, not the RDMA kexts. See [Tested configurations](#tested-configurations) and
+[ane-bonded-guard](https://github.com/Anemll/ane-bonded-guard) before relying on the ANE.
 
 > [!WARNING]
 > This is unsupported and will weaken the security of your system! **For research purposes only.** The
@@ -285,27 +286,58 @@ still there. To restore it:
 ## Tested configurations
 
 **Hardware: Apple M6 only** (Mac18,5, Thunderbolt 4). Other TB4 Macs are untested with this fork. The "ANE" column
-shows how the Neural Engine behaved while the RDMA kexts were loaded:
+is what was observed while the RDMA kexts were loaded. The cause turned out to be unrelated to the kexts (see below).
 
-| macOS | Build | Mac | RDMA | ANE with the RDMA kexts loaded |
+| macOS | Build | Mac | RDMA | ANE observed with the RDMA kexts loaded |
 |---|---|---|---|---|
-| 27.2 | 26B123 | m6 | works (37.4 Gbit/s) | **Inconsistent.** Fine at first. From the day after the install, every bonded Core AI program hung. Unloading RDMAEnabler cleared it without a reboot. |
-| 27.3 | 26C5035r | m6 | kexts load | **Hung again** after reboots. Unloading RDMAEnabler no longer cleared it; only a boot without the RDMA kexts did. |
-| 27.2.1 | 26B131 | m6b | works | **Every Core AI ANE call hung,** also right after a fresh boot. CoreML and the private ANE API worked at the same time. |
-| 27.3 | **26C5047e** | m6, m6b | works: 5.41 µs at 128 B, 37.4 Gbit/s | **No hang.** Core AI, CoreML and the private ANE API all ran with all three kexts loaded and RDMA active, including every TP2 test (25-26 Nov 2026). |
+| 27.2 | 26B123 | m6 | works (37.4 Gbit/s) | Fine at first. From the day after the install, bonded Core AI programs hung. Unloading RDMAEnabler seemed to clear it. |
+| 27.3 | 26C5035r | m6 | kexts load | Hung again after reboots. Unloading RDMAEnabler no longer cleared it. |
+| 27.2.1 | 26B131 | m6b | works | Every Core AI ANE call hung, also right after a fresh boot. CoreML and the private ANE API worked at the same time. |
+| 27.3 | **26C5047e** | m6, m6b | works: 5.41 µs at 128 B, 37.4 Gbit/s | Core AI, CoreML and the private ANE API all ran with all three kexts loaded and RDMA active, including every TP2 test (25-26 Nov 2026). |
 
-Use 26C5047e or later. On 26B123 the hang began about a day after the install, so a clean first run proves little.
-After every macOS update, run something on the ANE before relying on it.
+Use 26C5047e or later for RDMA. After every macOS update, run `./rdma-setup.sh verify` (an update can rebuild the
+AuxKC from the old staged kexts) and run something on the ANE.
 
-**The hang.** A Core AI call waits 100 s and fails with
-`ANEProgramProcessRequestDirect() status=0xf statusType=0x9: Request cancelled`, and the kernel logs
-`waitForSynchronousCompletion: SyncRequest timed out after 100000 ms`. To check for it:
+**The ANE hang is an Apple bug, not the RDMA kexts.**
+[ane-bonded-guard](https://github.com/Anemll/ane-bonded-guard) later reproduced it on stock M6 Macs with Full
+Security, SIP enabled, no AuxKC and `rdma_ctl` disabled, on 26C5047e and 26C5056a. Reported to Apple as
+FB25845721.
+
+What triggers it:
+- A **bonded-only** compiled ANE model: Core AI with `MPSGRAPH_ANE_BONDED_COMPILE_MODE=2`, which holds only the
+  dual-ANE variant.
+- The ANE load balancer (`AppleH16ANEInterface`, `H1xANELoadBalancer`) wanting a single-ANE variant, which such a model
+  doesn't have. The kernel then retries every 5 ms for 100 s. Afterwards the request can stay stuck in the kernel until
+  a reboot.
+- It happens in these cases:
+  - the first minutes after a boot (5 of 5 reboots);
+  - every time at `TaskPriority.background` (QoS 9);
+  - while another process holds one ANE at a higher QoS.
+
+Models that carry both variants fall back to one ANE and don't hang. Those are the default `mode=0`, CoreML, and the
+private API's default compile. That fits the table: on 26B131 only Core AI hung. The kext correlations above were
+most likely coincidence with reboots and warm-up.
+
+**Workaround:** run `python ane_bonded_guard.py` from ane-bonded-guard once per boot, before the first bonded-only
+model.
+- It warms up the load balancer with a small `mode=0` model, then checks a `mode=2` probe.
+- Later runs in the same boot return in under 5 ms.
+- On m6 (26C5047e, all three kexts loaded, 3 Dec 2026), the guard's first bonded-only call still spent about 0.6 s in
+  "not able to select correct variant" retries. Then it ran bonded and nothing stayed stuck.
+
+**Signs of the hang.** The call fails after 100 s with
+`ANEProgramProcessRequestDirect() status=0xf statusType=0x9: Request cancelled`. The kernel logs a steady stream of
+`schedule: not able to select correct variant for request` and `scheduling fast retry in 5 ms` (about 2,000 lines/s).
+It may also log `waitForSynchronousCompletion: SyncRequest timed out after 100000 ms`. To check:
 
 ```bash
-log show --last 10m --predicate 'process == "kernel"' | grep -c "SyncRequest timed out"
+/usr/bin/log show --last 10m --predicate 'process == "kernel"' | grep -c "SyncRequest timed out"
+# with nothing using the ANE: 0 = clean
+/usr/bin/log show --last 30s --predicate 'process == "kernel"' | grep -c "scheduling fast retry"
 ```
 
-Kernel lines about "fast retry" or "not able to select correct variant" are routine and are not a sign of the hang.
+The retry lines also appear in large numbers during runs that work. They mean a stuck request only if they keep
+coming while no process is using the ANE. Only a reboot clears a stuck request.
 
 ## Notes for RDMA programmers
 
@@ -381,6 +413,8 @@ Instead of patching AppleThunderboltRDMA itself, I made a simple kext, RDMAEnabl
   from.
 - **[MLX](https://github.com/ml-explore/mlx) (JACCL)** and **[ANEMLL forge](https://github.com/Anemll/anemll-forge)**
   (the Core AI bridge and VQ formats): both used by `bench/tp2`.
+- **[ane-bonded-guard](https://github.com/Anemll/ane-bonded-guard):** found the real cause of the ANE hang and
+  provides the once-per-boot workaround.
 
 ## License
 
