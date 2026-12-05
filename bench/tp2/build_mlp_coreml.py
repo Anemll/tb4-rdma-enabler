@@ -1,7 +1,9 @@
-"""CoreML counterpart of build_mlp.py: the Llama-3-8B MLP (H 4096, F 14336) and its two TP=2 shards from one set of
+"""CoreML counterpart of build_mlp.py: the Llama-3-8B MLP (H 4096, F 14336; env HID / FFN for others) and its TP=2 shards from one set of
 random weights (same generator and order as build_mlp.py), one compiled model per row count T (layout [1, H, 1, T]):
     OUT/mlp_{tp0,tp1,full}_T{T}.mlmodelc   (y_full == y_tp0 + y_tp1)
-    [LABELS=tp0,tp1,full] PY build_mlp_coreml.py OUT_DIR [T,T,...]   (PY: a venv with torch + coremltools)"""
+    [LABELS=tp0,tp1,full] PY build_mlp_coreml.py OUT_DIR [T,T,...]   (PY: a venv with torch + coremltools)
+Uneven splits (e.g. the TP=3 star of tp2_mlp -S): SHARDS=label:f0:f1,... builds rows [f0, f1) of F per label instead,
+    SHARDS=q2:7168:10752,q3:10752:14336 PY build_mlp_coreml.py OUT_DIR 1,8,64   (with tp0 = [0, 7168): y_full = sum)"""
 import os, shutil, sys, time
 import numpy as np
 import torch
@@ -9,7 +11,7 @@ import coremltools as ct
 from coremltools.converters.mil import Builder as mb
 from coremltools.converters.mil.mil import types
 
-H, F = 4096, 14336
+H, F = int(os.environ.get("HID", 4096)), int(os.environ.get("FFN", 14336))   # env HID / FFN: 5120 / 17408 for Qwen3.8-27B
 out = sys.argv[1]; TS = [int(t) for t in (sys.argv[2] if len(sys.argv) > 2 else "1,8,64").split(",")]
 TARGET = ct.target.macOS15
 torch.manual_seed(0)
@@ -40,6 +42,14 @@ def build(label, g, u, d, T):
 os.makedirs(out, exist_ok=True)
 h = F // 2
 LABELS = os.environ.get("LABELS", "tp0,tp1,full").split(",")
+if os.environ.get("SHARDS"):
+    shards = [(lab, int(a), int(b)) for lab, a, b in (s.split(":") for s in os.environ["SHARDS"].split(","))]
+    for lab, a, b in shards:
+        if not 0 <= a < b <= F: sys.exit(f"shard {lab}: rows [{a}, {b}) outside [0, {F})")
+    for T in TS:
+        for lab, a, b in shards:
+            build(lab, Wg[a:b], Wu[a:b], Wd[:, a:b], T)
+    sys.exit(0)
 for T in TS:
     if "tp0" in LABELS: build("tp0", Wg[:h], Wu[:h], Wd[:, :h], T)
     if "tp1" in LABELS: build("tp1", Wg[h:], Wu[h:], Wd[:, h:], T)

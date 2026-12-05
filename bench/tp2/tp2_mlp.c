@@ -9,10 +9,16 @@
 //   node 1 (listens): tp2_mlp -r 1 -d rdma_en2 -m mlp_tp1.aimodel
 //   node 0:           tp2_mlp -r 0 -d rdma_en3 -p 10.1.12.62 -m mlp_tp0.aimodel -f mlp_full.aimodel
 //   options: -H 4096 (hidden size; 5120 for Qwen3.8-27B)  -e d1,d8,p64 (entries)  -n 2000 (iterations per phase)  -P 18600 (TCP port for setup / barriers)
-//   local only (no RDMA): tp2_mlp -l -m PKG [-e ...] [-n ...]   times each entry on this Mac (first call too)
+//   local only (no RDMA): tp2_mlp -l -m PKG [-e ...] [-n ...]   times each entry on this Mac (first call too);
+//     with -f REF also compares -m's output with REF's for the same x (e.g. -B metal -m F:0:F:mxfp4 -f F:0:F)
 //   all-reduce only (no ANE): add -a instead of -m/-f; -e takes row counts (default 1,8,64)
 //   all-reduce via Apple's JACCL instead of ibverbs: -R jaccl (env MLX_JACCL_COORDINATOR, MLX_IBV_DEVICES)
 //   CoreML instead of Core AI: -B coreml, with -m/-f as prefixes of PREFIX_T<T>.mlmodelc (build_mlp_coreml.py)
+//   Metal GPU kernels instead: -B metal, with -m/-f as shard specs F:a:b (metal_backend.mm; weights made on the GPU)
+//   star (-S): TP over 3+ Macs cabled as a star or line around a hub. Node 0 is the hub, with one RDMA link per leaf
+//     (-d DEV1,DEV2 -p LEAF1_IPV4,LEAF2_IPV4); leaves run -r 1, -r 2, ... with their own -d. Each leaf sends its
+//     partial to the hub, which sums all partials and sends the total back. Shards may be uneven (SHARDS= in
+//     build_mlp_coreml.py). Works with -a, and with -f on the hub for the check against the unsplit MLP.
 #include <arpa/inet.h>
 #include <errno.h>
 #include <infiniband/verbs.h>
@@ -45,6 +51,14 @@ extern void *cml_open(const char *path, int compute, char *err, int cap);
 extern int cml_info(void *h, int64_t xs[4], int64_t xst[4], void **xa, int64_t ys[4], int64_t yst[4], void **ya);
 extern int cml_run(void *h, char *err, int cap);
 static int use_coreml = 0;
+// ---- Metal GPU backend (metal_backend.mm): -B metal; -m / -f are then shard specs F:a:b (rows [a, b) of F), with
+// weights generated on the GPU (no files), e.g. -H 5120 -m 17408:0:8704 and -f 17408:0:17408 for the check
+extern void *mtl_open(const char *spec, int H, int T, char *err, int cap);
+extern int mtl_info(void *h, int64_t xs[4], int64_t xst[4], void **xa, int64_t ys[4], int64_t yst[4], void **ya);
+extern int mtl_run(void *h, char *err, int cap);
+extern double mtl_last_gpu_us(void);
+extern double mtl_weight_bytes(void *h);
+static int use_metal = 0;
 // ---- JACCL all-reduce (jaccl_backend.cpp): -R jaccl replaces this file's ibverbs all-reduce with Apple's JACCL
 extern int jac_init(char *err, int cap);
 extern int jac_rank(void);
@@ -102,6 +116,12 @@ static void *buffer(const tdesc *d) {
 }
 static void func_open(func_t *f, void *model, const char *entry) {
 	memset(f, 0, sizeof *f);
+	if (use_metal) {
+		if (!(f->cml = mtl_open((const char *)model, H, entry_rows(entry), err, sizeof err))) die("metal %s: %s", (const char *)model, err);
+		mtl_info(f->cml, f->dx.shape, f->dx.strides, &f->xa, f->dy.shape, f->dy.strides, &f->ya);
+		f->T = (int)f->dx.shape[3];
+		return;
+	}
 	if (use_coreml) {
 		char path[1024]; snprintf(path, sizeof path, "%s_T%d.mlmodelc", (const char *)model, entry_rows(entry));
 		if (!(f->cml = cml_open(path, compute_pref(), err, sizeof err))) die("coreml %s: %s", path, err);
@@ -121,10 +141,10 @@ static void func_open(func_t *f, void *model, const char *entry) {
 	f->xa = cai_buffer_address(f->x); f->ya = cai_buffer_address(f->y);
 }
 static void func_run(func_t *f) {
-	if (use_coreml ? cml_run(f->cml, err, sizeof err) : cai_run(1, &f->bind, NULL, err, sizeof err)) die("run: %s", err);
+	if (use_metal ? mtl_run(f->cml, err, sizeof err) : use_coreml ? cml_run(f->cml, err, sizeof err) : cai_run(1, &f->bind, NULL, err, sizeof err)) die("run: %s", err);
 }
 static void *out_buffer(func_t *f) {  // a second output-shaped buffer (the all-reduce result)
-	if (!use_coreml) return cai_buffer_address(buffer(&f->dy));
+	if (!use_coreml && !use_metal) return cai_buffer_address(buffer(&f->dy));
 	size_t n = (size_t)(f->dy.shape[0] * f->dy.strides[0]) * sizeof(f16);
 	void *p = aligned_alloc(16384, (n + 16383) & ~(size_t)16383); memset(p, 0, n); return p;
 }
@@ -151,6 +171,7 @@ typedef struct {
 	struct ibv_context *ctx; struct ibv_pd *pd; struct ibv_cq *cq; struct ibv_qp *qp; struct ibv_mr *smr, *rmr;
 	uint8_t *sbuf, *rbuf; size_t slot, msg; enum ibv_mtu mtu; uint16_t lid; qpinfo me;
 	int pend[RING_MAX], ph, pn;  // received slots not consumed yet (FIFO)
+	int sent;                    // the last posted send has completed
 } rdma_t;
 
 static void post_recv(rdma_t *r, int i) {
@@ -208,26 +229,32 @@ static void rdma_qp(rdma_t *r, int fd, size_t msg) {
 	if (ibv_modify_qp(r->qp, &a, IBV_QP_STATE | IBV_QP_SQ_PSN)) die("QP -> RTS");
 	barrier(fd);  // both QPs ready (receives posted) before anyone sends
 }
-// Send `bytes` from sbuf, return the slot holding the peer's message (FIFO; the peer may already be one ahead).
-static int exchange(rdma_t *r, size_t bytes) {
+static void post_send_msg(rdma_t *r, size_t bytes) {  // send `bytes` from sbuf; poll_link sets r->sent
 	struct ibv_sge sge = {.addr = (uintptr_t)r->sbuf, .length = (uint32_t)bytes, .lkey = r->smr->lkey};
 	struct ibv_send_wr wr = {.wr_id = SEND_ID, .sg_list = &sge, .num_sge = 1, .opcode = IBV_WR_SEND,
 		.send_flags = IBV_SEND_SIGNALED}, *bad;
+	r->sent = 0;
 	if (ibv_post_send(r->qp, &wr, &bad)) die("ibv_post_send: %s", strerror(errno));
-	int sent = 0; double t0 = now_us();
-	while (!sent || !r->pn) {
-		struct ibv_wc wc[8]; int n = ibv_poll_cq(r->cq, 8, wc);
-		if (n < 0) die("ibv_poll_cq");
-		for (int i = 0; i < n; i++) {
-			if (wc[i].status != IBV_WC_SUCCESS) die("completion error: %s", ibv_wc_status_str(wc[i].status));
-			if (wc[i].wr_id == SEND_ID) { sent = 1; continue; }
-			if (wc[i].byte_len != bytes) die("got %u bytes, expected %zu", wc[i].byte_len, bytes);
-			r->pend[(r->ph + r->pn++) % RING] = (int)wc[i].wr_id;
-		}
-		if (!n && now_us() - t0 > 5e6) die("RDMA exchange timed out (5 s): peer gone or message lost (UC)");
+}
+static int poll_link(rdma_t *r, size_t bytes) {  // one CQ poll: notes send completions, queues received slots
+	struct ibv_wc wc[8]; int n = ibv_poll_cq(r->cq, 8, wc);
+	if (n < 0) die("ibv_poll_cq");
+	for (int i = 0; i < n; i++) {
+		if (wc[i].status != IBV_WC_SUCCESS) die("completion error: %s", ibv_wc_status_str(wc[i].status));
+		if (wc[i].wr_id == SEND_ID) { r->sent = 1; continue; }
+		if (wc[i].byte_len != bytes) die("got %u bytes, expected %zu", wc[i].byte_len, bytes);
+		r->pend[(r->ph + r->pn++) % RING] = (int)wc[i].wr_id;
 	}
-	int s = r->pend[r->ph]; r->ph = (r->ph + 1) % RING; r->pn--;
-	return s;
+	return n;
+}
+static int take_recv(rdma_t *r) { int s = r->pend[r->ph]; r->ph = (r->ph + 1) % RING; r->pn--; return s; }
+// Send `bytes` from sbuf, return the slot holding the peer's message (FIFO; the peer may already be one ahead).
+static int exchange(rdma_t *r, size_t bytes) {
+	post_send_msg(r, bytes);
+	double t0 = now_us();
+	while (!r->sent || !r->pn)
+		if (!poll_link(r, bytes) && now_us() - t0 > 5e6) die("RDMA exchange timed out (5 s): peer gone or message lost (UC)");
+	return take_recv(r);
 }
 // y (model layout) -> pack -> exchange -> out = mine + peer's (model layout). Identical result on both nodes.
 static void allreduce_raw(rdma_t *r, void *y, const tdesc *d, int T, void *o) {
@@ -247,6 +274,70 @@ static void allreduce_raw(rdma_t *r, void *y, const tdesc *d, int T, void *o) {
 	post_recv(r, slot);
 }
 static void allreduce(rdma_t *r, func_t *f, void *out) { allreduce_raw(r, f->ya, &f->dy, f->T, out); }
+
+// ---- star (-S): the hub (node 0) holds one link per leaf; every node ends with the same total ----
+#define MAXL 8
+static int star = 0, myrank = 0, nlinks = 0;
+static rdma_t links[MAXL];
+static int lfd[MAXL], lrank[MAXL];   // per link: TCP side channel and the rank at its far end (hub: the leaves; leaf: 0)
+static int ordn, ordr[MAXL];          // the hub's link order (leaf ranks), known to every node: the summation order
+// y (model layout) -> out = node 0's partial + each leaf's, in the hub's link order (model layout).
+// raw: transport only (no pack / sum / unpack), for timing the bare star exchange.
+// Model layout <-> packed [H][T], row by row (the model's T axis is contiguous; rows may be padded).
+static void pack_rows(f16 *dst, const void *y, const tdesc *d, int T) {
+	if (d->strides[3] != 1) { for (int c = 0; c < H; c++) for (int t = 0; t < T; t++) dst[c * T + t] = *at((void *)y, d, c, t); return; }
+	if (d->strides[1] == T) { memcpy(dst, y, (size_t)H * T * sizeof(f16)); return; }
+	for (int c = 0; c < H; c++) memcpy(dst + (size_t)c * T, (const f16 *)y + c * d->strides[1], T * sizeof(f16));
+}
+static void unpack_rows(void *o, const tdesc *d, const f16 *src, int T) {
+	if (d->strides[3] != 1) { for (int c = 0; c < H; c++) for (int t = 0; t < T; t++) *at(o, d, c, t) = src[c * T + t]; return; }
+	if (d->strides[1] == T) { memcpy(o, src, (size_t)H * T * sizeof(f16)); return; }
+	for (int c = 0; c < H; c++) memcpy((f16 *)o + c * d->strides[1], src + (size_t)c * T, T * sizeof(f16));
+}
+static void allreduce_star(void *y, const tdesc *d, int T, void *o, int raw) {
+	size_t bytes = (size_t)H * T * sizeof(f16);
+	if (myrank != 0) {  // leaf: partial -> hub, total <- hub
+		rdma_t *r = &links[0];
+		if (!raw) pack_rows((f16 *)r->sbuf, y, d, T);
+		int slot = exchange(r, bytes);
+		if (!raw) unpack_rows(o, d, (f16 *)(r->rbuf + slot * r->slot), T);
+		post_recv(r, slot);
+		return;
+	}
+	int slot[MAXL]; f16 *p[MAXL]; double t0 = now_us();
+	for (int i = 0; i < nlinks; i++) {  // every leaf's partial
+		while (!links[i].pn)
+			if (!poll_link(&links[i], bytes) && now_us() - t0 > 5e6) die("star: no partial from node %d in 5 s", lrank[i]);
+		slot[i] = take_recv(&links[i]); p[i] = (f16 *)(links[i].rbuf + slot[i] * links[i].slot);
+	}
+	if (!raw) {  // total = own + each leaf's in link order (fp32), packed into link 0's send buffer, copied to the rest
+		f16 *q = (f16 *)links[0].sbuf;
+		const f16 *mine = y;
+		if (d->strides[3] != 1 || d->strides[1] != T) {  // padded model rows: pack own partial first
+			static f16 *own; static size_t ownn;
+			if (ownn < bytes) { free(own); own = malloc(bytes); ownn = bytes; }
+			pack_rows(own, y, d, T); mine = own;
+		}
+		size_t n = (size_t)H * T;
+		if (nlinks == 2) {
+			const f16 *a = p[0], *b = p[1];
+			for (size_t k = 0; k < n; k++) q[k] = (f16)((float)mine[k] + (float)a[k] + (float)b[k]);
+		} else {
+			for (size_t k = 0; k < n; k++) {
+				float s = (float)mine[k];
+				for (int i = 0; i < nlinks; i++) s += (float)p[i][k];
+				q[k] = (f16)s;
+			}
+		}
+		for (int i = 1; i < nlinks; i++) memcpy(links[i].sbuf, q, bytes);
+		unpack_rows(o, d, q, T);
+	}
+	for (int i = 0; i < nlinks; i++) { post_recv(&links[i], slot[i]); post_send_msg(&links[i], bytes); }
+	t0 = now_us();
+	for (int i = 0; i < nlinks; i++)
+		while (!links[i].sent)
+			if (!poll_link(&links[i], bytes) && now_us() - t0 > 5e6) die("star: send to node %d did not complete", lrank[i]);
+}
 static void fill(f16 *p, int n, uint64_t s) {
 	for (int i = 0; i < n; i++) {
 		s = s * 6364136223846793005ULL + 1442695040888963407ULL;
@@ -298,12 +389,182 @@ static stats summarize(double *v, int n) {
 	return (stats){v[n / 2], v[n / 10], v[n * 9 / 10], m / n};
 }
 
+// ---- star driver (-S) ----
+static void barrier_all(void) { for (int i = 0; i < nlinks; i++) barrier(lfd[i]); }
+static void qp_all(size_t bytes) { for (int i = 0; i < nlinks; i++) rdma_qp(&links[i], lfd[i], bytes); }
+// Hub: collect every leaf's stats (and one value each) and return them with its own first; leaves send theirs.
+static void gather(stats st[4], double v, stats all[][4], double *vall) {
+	stats junk[4]; double jv;
+	if (myrank != 0) { xfer(lfd[0], junk, st, sizeof junk); xfer(lfd[0], &jv, &v, sizeof v); return; }
+	memcpy(all[0], st, sizeof junk); vall[0] = v;
+	for (int i = 0; i < nlinks; i++) { xfer(lfd[i], all[1 + i], st, sizeof junk); xfer(lfd[i], &vall[1 + i], &v, sizeof v); }
+}
+static void print_row(const char *name, stats all[][4], int ph) {
+	printf("  %-18s", name);
+	for (int k = 0; k <= nlinks; k++)
+		printf("  node%d %7.1f / %7.1f / %7.1f", k ? lrank[k - 1] : 0, all[k][ph].med, all[k][ph].p10, all[k][ph].p90);
+	printf("\n");
+}
+static int star_main(char *devs, char *peers, const char *pkg, const char *full, const char *entries, int iters,
+                     int port, int aronly) {
+	int maxT = 64;
+	if (aronly) {
+		char l[256]; snprintf(l, sizeof l, "%s", entries); maxT = 1;
+		for (char *sv, *e = strtok_r(l, ",", &sv); e; e = strtok_r(NULL, ",", &sv))
+			if (entry_rows(e) > maxT) maxT = entry_rows(e);
+	}
+	size_t slot = (size_t)H * maxT * sizeof(f16);
+	int32_t ord[MAXL + 1] = {0}, junk[MAXL + 1] = {0};
+	if (myrank == 0) {  // hub: one device + leaf address per link, in the order given
+		char *s1, *s2, *d = strtok_r(devs, ",", &s1), *p = strtok_r(peers, ",", &s2);
+		for (; d && p; d = strtok_r(NULL, ",", &s1), p = strtok_r(NULL, ",", &s2)) {
+			if (nlinks == MAXL) die("-S: at most %d leaves", MAXL);
+			rdma_open(&links[nlinks], d, slot);
+			lfd[nlinks] = tcp_open(p, port);
+			int32_t me = 0, r; xfer(lfd[nlinks], &r, &me, sizeof r);
+			lrank[nlinks] = r;
+			printf("link %d: %s <-> node %d (%s)\n", nlinks, d, r, p);
+			nlinks++;
+		}
+		if (d || p || !nlinks) die("-S hub: give one -d device per -p leaf address (comma-separated)");
+		ord[0] = nlinks; for (int i = 0; i < nlinks; i++) ord[1 + i] = lrank[i];
+		for (int i = 0; i < nlinks; i++) xfer(lfd[i], junk, ord, sizeof ord);
+	} else {  // leaf: one link, to the hub
+		rdma_open(&links[0], devs, slot);
+		lfd[0] = tcp_open(NULL, port);
+		int32_t me = myrank, h; xfer(lfd[0], &h, &me, sizeof h);
+		xfer(lfd[0], ord, junk, sizeof ord);
+		nlinks = 1; lrank[0] = 0;
+	}
+	ordn = ord[0]; for (int i = 0; i < ordn; i++) ordr[i] = ord[1 + i];
+	printf("star: node %d of %d (%s), summation order node 0", myrank, ordn + 1, myrank ? "leaf" : "hub");
+	for (int i = 0; i < ordn; i++) printf(" + node %d", ordr[i]);
+	printf("\n"); fflush(stdout);
+	stats all[MAXL + 1][4]; double vall[MAXL + 1];
+
+	if (aronly) {  // the star all-reduce alone, on fixed data; every node checks the total
+		double *ex = malloc(sizeof(double) * iters), *ar = malloc(sizeof(double) * iters);
+		char l[256]; snprintf(l, sizeof l, "%s", entries);
+		for (char *sv, *e = strtok_r(l, ",", &sv); e; e = strtok_r(NULL, ",", &sv)) {
+			int T = entry_rows(e), n = H * T; size_t bytes = (size_t)n * sizeof(f16);
+			qp_all(bytes);
+			tdesc d = {{1, H, 1, T}, {(int64_t)H * T, T, T, 1}};
+			f16 *y = malloc(bytes), *o = malloc(bytes), *tmp = malloc(bytes); float *acc = malloc(sizeof(float) * n);
+			fill(y, n, 1000 + myrank);
+			fill(tmp, n, 1000); for (int i = 0; i < n; i++) acc[i] = (float)tmp[i];  // same order as the hub
+			for (int k = 0; k < ordn; k++) { fill(tmp, n, 1000 + ordr[k]); for (int i = 0; i < n; i++) acc[i] += (float)tmp[i]; }
+			barrier_all();
+			for (int i = 0; i < 50; i++) allreduce_star(y, &d, T, o, 0);  // warm-up
+			barrier_all();
+			for (int i = 0; i < iters; i++) { double a = now_us(); allreduce_star(y, &d, T, o, 1); ex[i] = now_us() - a; }
+			barrier_all();
+			for (int i = 0; i < iters; i++) { double a = now_us(); allreduce_star(y, &d, T, o, 0); ar[i] = now_us() - a; }
+			double maxd = 0;
+			for (int i = 0; i < n; i++) { double dd = (double)(f16)acc[i] - (double)o[i]; if (dd < 0) dd = -dd; if (dd > maxd) maxd = dd; }
+			stats st[4] = {summarize(ex, iters), summarize(ar, iters), {0}, {0}};
+			gather(st, maxd, all, vall);
+			if (myrank == 0) {
+				printf("[T=%d] star all-reduce, %zu KB per message (median / p10 / p90 us)\n", T, bytes >> 10);
+				print_row("exchange (RDMA)", all, 0); print_row("all-reduce (+sum)", all, 1);
+				printf("  check vs the sum of all partials: max |error|");
+				for (int k = 0; k <= nlinks; k++) printf(" node%d %g", k ? lrank[k - 1] : 0, vall[k]);
+				printf("\n"); fflush(stdout);
+			}
+			free(y); free(o); free(tmp); free(acc);
+		}
+		barrier_all();
+		return 0;
+	}
+
+	double t0 = now_us();
+	void *model = (use_coreml || use_metal) ? (void *)pkg : cai_model_load(pkg, compute_pref(), 1, err, sizeof err);
+	if (!model) die("load %s: %s", pkg, err);
+	void *fmodel = NULL;
+	if (full && !(fmodel = (use_coreml || use_metal) ? (void *)full : cai_model_load(full, compute_pref(), 1, err, sizeof err))) die("load %s: %s", full, err);
+	printf("packages loaded in %.1f s\n", (now_us() - t0) / 1e6);
+	double *ts = malloc(sizeof(double) * iters), *gts = malloc(sizeof(double) * iters);
+	char list[256]; snprintf(list, sizeof list, "%s", entries);
+	for (char *save, *e = strtok_r(list, ",", &save); e; e = strtok_r(NULL, ",", &save)) {
+		func_t f, g; func_open(&f, model, e); fill_x(&f);
+		qp_all((size_t)H * f.T * sizeof(f16));
+		void *ysum = out_buffer(&f);
+		t0 = now_us();
+		for (int i = 0; i < 20; i++) func_run(&f);
+		printf("[%s] T=%d: shard ready (first calls %.1f s)\n", e, f.T, (now_us() - t0) / 1e6); fflush(stdout);
+		stats st[4] = {{0}};  // shard, all-reduce, TP step, shard GPU time (Metal)
+		barrier_all();
+		for (int ph = 0; ph < 3; ph++) {  // 0 shard, 1 all-reduce, 2 TP step
+			barrier_all();
+			for (int i = 0; i < iters; i++) {
+				double a = now_us();
+				if (ph != 1) func_run(&f);
+				if (ph == 0 && use_metal) gts[i] = mtl_last_gpu_us();
+				if (ph != 0) allreduce_star(f.ya, &f.dy, f.T, ysum, 0);
+				ts[i] = now_us() - a;
+			}
+			st[ph] = summarize(ts, iters);
+		}
+		if (use_metal) st[3] = summarize(gts, iters);
+		barrier_all();
+		gather(st, use_metal ? mtl_weight_bytes(f.cml) : 0, all, vall);  // each node's weight bytes per call
+		stats single = {0}, gsingle = {0}; double maxd = 0, maxy = 0, se = 0, sy = 0;
+		if (fmodel) {  // hub: the total vs the unsplit MLP, then its time on one Mac (the leaves idle)
+			func_open(&g, fmodel, e); fill_x(&g);
+			for (int i = 0; i < 20; i++) func_run(&g);
+			for (int c = 0; c < H; c++)
+				for (int t = 0; t < f.T; t++) {
+					double a = *at(g.ya, &g.dy, c, t), b = *at(ysum, &f.dy, c, t), dd = a - b;
+					if (dd < 0) dd = -dd;
+					if (dd > maxd) maxd = dd;
+					if ((a < 0 ? -a : a) > maxy) maxy = a < 0 ? -a : a;
+					se += dd * dd; sy += a * a;
+				}
+			for (int i = 0; i < iters; i++) { double a = now_us(); func_run(&g); ts[i] = now_us() - a; if (use_metal) gts[i] = mtl_last_gpu_us(); }
+			single = summarize(ts, iters);
+			if (use_metal) gsingle = summarize(gts, iters);
+		}
+		barrier_all();
+		if (myrank == 0) {
+			printf("[%s] T=%d, %zu KB per message, %d nodes (median / p10 / p90 us)\n", e, f.T,
+			       (size_t)H * f.T * sizeof(f16) / 1024, nlinks + 1);
+			print_row("shard", all, 0); print_row("all-reduce (star)", all, 1); print_row("TP step", all, 2);
+			if (use_metal) {  // actual GB/s: the weight bytes each node reads per call, over its wall and GPU time
+				double tot = 0;
+				print_row("shard GPU time", all, 3);
+				printf("  %-18s", "actual GB/s");
+				for (int k = 0; k <= nlinks; k++) {
+					tot += vall[k];
+					printf("  node%d %3.0f MB: %3.0f call, %3.0f GPU  ", k ? lrank[k - 1] : 0, vall[k] / 1e6,
+					       vall[k] / all[k][0].med / 1e3, vall[k] / all[k][3].med / 1e3);
+				}
+				printf("\n  %-18s  %.0f MB per step in %.1f us: %.0f GB/s\n", "all nodes", tot / 1e6, all[0][2].med,
+				       tot / all[0][2].med / 1e3);
+			}
+			if (fmodel) {
+				printf("  %-18s  node0 %7.1f / %7.1f / %7.1f\n", "single (full MLP)", single.med, single.p10, single.p90);
+				if (use_metal) {
+					double fb = mtl_weight_bytes(g.cml);
+					printf("  %-18s  node0 GPU %7.1f us; %.0f MB: %.0f GB/s per call, %.0f GB/s GPU\n", "", gsingle.med,
+					       fb / 1e6, fb / single.med / 1e3, fb / gsingle.med / 1e3);
+				}
+				printf("  TP%d speedup %.2fx over node 0 alone; check sum of shards vs y_full: max |diff| %.4g "
+				       "(max |y| %.3g), rel RMS %.2e\n", nlinks + 1, single.med / st[2].med, maxd, maxy,
+				       sy > 0 ? __builtin_sqrt(se / sy) : 0);
+			}
+			fflush(stdout);
+		}
+	}
+	barrier_all();
+	return 0;
+}
+
 int main(int argc, char **argv) {
 	mach_timebase_info(&tb);
 	int role = -1, iters = 2000, port = 18600, ch, local = 0, aronly = 0;
 	const char *dev = NULL, *peer = NULL, *pkg = NULL, *full = NULL, *entries = "d1,d8,p64";
-	while ((ch = getopt(argc, argv, "aB:H:R:lr:d:p:m:f:e:n:P:")) != -1) switch (ch) {
+	while ((ch = getopt(argc, argv, "aB:H:R:lSr:d:p:m:f:e:n:P:")) != -1) switch (ch) {
 		case 'a': aronly = 1; break;
+		case 'S': star = 1; break;
 		case 'l': local = 1; break;
 		case 'r': role = atoi(optarg); break;
 		case 'd': dev = optarg; break;
@@ -315,34 +576,66 @@ int main(int argc, char **argv) {
 		case 'P': port = atoi(optarg); break;
 		case 'H': H = atoi(optarg); break;
 		case 'R': use_jaccl = !strcmp(optarg, "jaccl"); if (!use_jaccl && strcmp(optarg, "ibv")) die("-R ibv|jaccl"); break;
-		case 'B': use_coreml = !strcmp(optarg, "coreml"); if (!use_coreml && strcmp(optarg, "coreai")) die("-B coreai|coreml"); break;
+		case 'B':
+			use_coreml = !strcmp(optarg, "coreml"); use_metal = !strcmp(optarg, "metal");
+			if (!use_coreml && !use_metal && strcmp(optarg, "coreai")) die("-B coreai|coreml|metal");
+			break;
 		default: die("usage: see the header of tp2_mlp.c");
 	}
 	if (local && pkg) {
 		setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", "2", 0);
-		printf("local: %s (%s), compute %s, bonded mode %s\n", pkg, use_coreml ? "CoreML" : "Core AI", (const char *[]){"ANE", "GPU", "CPU", "default"}[compute_pref() & 3], getenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE")); fflush(stdout);
+		printf("local: %s (%s), compute %s, bonded mode %s\n", pkg, use_metal ? "Metal GPU" : use_coreml ? "CoreML" : "Core AI", (const char *[]){"ANE", "GPU", "CPU", "default"}[compute_pref() & 3], getenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE")); fflush(stdout);
 		double t = now_us();
-		void *m = use_coreml ? (void *)pkg : cai_model_load(pkg, compute_pref(), 1, err, sizeof err); if (!m) die("load %s: %s", pkg, err);
+		void *m = (use_coreml || use_metal) ? (void *)pkg : cai_model_load(pkg, compute_pref(), 1, err, sizeof err); if (!m) die("load %s: %s", pkg, err);
 		printf("  loaded in %.1f s\n", (now_us() - t) / 1e6);
 		double *v = malloc(sizeof(double) * iters); char l[256]; snprintf(l, sizeof l, "%s", entries);
 		for (char *sv, *e = strtok_r(l, ",", &sv); e; e = strtok_r(NULL, ",", &sv)) {
 			func_t f; func_open(&f, m, e); fill_x(&f);
 			t = now_us(); func_run(&f); double first = (now_us() - t) / 1e3;
 			for (int i = 0; i < 10; i++) func_run(&f);
-			for (int i = 0; i < iters; i++) { double a = now_us(); func_run(&f); v[i] = now_us() - a; }
+			double *gv = malloc(sizeof(double) * iters);
+			for (int i = 0; i < iters; i++) { double a = now_us(); func_run(&f); v[i] = now_us() - a; if (use_metal) gv[i] = mtl_last_gpu_us(); }
 			stats s = summarize(v, iters);
-			printf("  [%s] T=%d: first call %.1f ms; median %.1f us (p10 %.1f, p90 %.1f)\n", e, f.T, first, s.med, s.p10, s.p90);
+			printf("  [%s] T=%d: first call %.1f ms; median %.1f us (p10 %.1f, p90 %.1f)", e, f.T, first, s.med, s.p10, s.p90);
+			if (use_metal) {
+				stats g = summarize(gv, iters); double wb = mtl_weight_bytes(f.cml);
+				printf("; GPU time %.1f us (p10 %.1f, p90 %.1f)\n      %.1f MB per call: %.0f GB/s per call, %.0f GB/s GPU",
+				       g.med, g.p10, g.p90, wb / 1e6, wb / s.med / 1e3, wb / g.med / 1e3);
+			}
+			printf("\n"); free(gv);
+			if (full) {  // same x through the -f model: how far -m's output is from it (e.g. a quantized MLP vs fp16)
+				void *fm = (use_coreml || use_metal) ? (void *)full : cai_model_load(full, compute_pref(), 1, err, sizeof err);
+				if (!fm) die("load %s: %s", full, err);
+				func_t g; func_open(&g, fm, e); fill_x(&g); func_run(&g); func_run(&f);
+				double maxd = 0, se = 0, sy = 0;
+				for (int c = 0; c < H; c++)
+					for (int t = 0; t < f.T; t++) {
+						double ref = *at(g.ya, &g.dy, c, t), d = *at(f.ya, &f.dy, c, t) - ref;
+						if (d < 0) d = -d;
+						if (d > maxd) maxd = d;
+						se += d * d; sy += ref * ref;
+					}
+				printf("      vs %s: max |diff| %.4g, rel RMS %.3e\n", full, maxd, sy > 0 ? __builtin_sqrt(se / sy) : 0);
+			}
 			fflush(stdout);
 		}
 		return 0;
 	}
-	if ((role != 0 && role != 1) || !dev || (!pkg && !aronly) || (role == 0 && !peer))
-		die("need -r 0|1 -d DEV, -m PKG (or -a), and -p PEER on node 0");
-	if (role == 1) full = NULL;
+	if (role < 0 || (!star && role > 1) || !dev || (!pkg && !aronly) || (role == 0 && !peer))
+		die("need -r 0|1 (-S: 0 hub, 1.. leaves) -d DEV, -m PKG (or -a), and -p PEER on node 0");
+	if (star && use_jaccl) die("-S uses its own star all-reduce over ibverbs, not -R jaccl");
+	if (role != 0) full = NULL;
 	setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", "2", 0);
 	if (getenv("TP2_RING")) RING = atoi(getenv("TP2_RING"));
 	if (RING < 2 || RING > RING_MAX) die("TP2_RING must be 2..%d", RING_MAX);
 	if (aronly && !strcmp(entries, "d1,d8,p64")) entries = "1,8,64";
+	if (star) {
+		myrank = role;
+		if (!aronly && !use_coreml && !use_metal && cai_abi_version() != 1) die("bridge ABI %d != 1", cai_abi_version());
+		printf("node %d (%s): %s, %s, %d iterations per phase\n", role, role ? "leaf" : "hub", dev,
+		       aronly ? "all-reduce only (no ANE)" : use_metal ? "Metal GPU" : use_coreml ? "CoreML" : "Core AI", iters);
+		return star_main((char *)dev, (char *)peer, pkg, full, entries, iters, port, aronly);
+	}
 	int maxT = 64;
 	if (aronly) {
 		char l[256]; snprintf(l, sizeof l, "%s", entries); maxT = 1;
@@ -350,8 +643,8 @@ int main(int argc, char **argv) {
 			if (entry_rows(e) > maxT) maxT = entry_rows(e);
 		printf("node %d: %s, all-reduce only (no ANE), T = %s, %d iterations per phase\n", role, dev, entries, iters);
 	} else {
-		if (!use_coreml && cai_abi_version() != 1) die("bridge ABI %d != 1", cai_abi_version());
-		printf("node %d: %s, %s %s, bonded mode %s, %d iterations per phase\n", role, dev, use_coreml ? "CoreML" : "Core AI package", pkg,
+		if (!use_coreml && !use_metal && cai_abi_version() != 1) die("bridge ABI %d != 1", cai_abi_version());
+		printf("node %d: %s, %s %s, bonded mode %s, %d iterations per phase\n", role, dev, use_metal ? "Metal GPU" : use_coreml ? "CoreML" : "Core AI package", pkg,
 		       getenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE"), iters);
 	}
 
@@ -419,10 +712,10 @@ int main(int argc, char **argv) {
 	}
 
 	double t0 = now_us();
-	void *model = use_coreml ? (void *)pkg : cai_model_load(pkg, compute_pref(), 1, err, sizeof err);
+	void *model = (use_coreml || use_metal) ? (void *)pkg : cai_model_load(pkg, compute_pref(), 1, err, sizeof err);
 	if (!model) die("load %s: %s", pkg, err);
 	void *fmodel = NULL;
-	if (full && !(fmodel = use_coreml ? (void *)full : cai_model_load(full, compute_pref(), 1, err, sizeof err))) die("load %s: %s", full, err);
+	if (full && !(fmodel = (use_coreml || use_metal) ? (void *)full : cai_model_load(full, compute_pref(), 1, err, sizeof err))) die("load %s: %s", full, err);
 	printf("packages loaded in %.1f s\n", (now_us() - t0) / 1e6);
 	double *ts = malloc(sizeof(double) * iters);
 
