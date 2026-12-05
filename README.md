@@ -17,9 +17,10 @@
 
 Apple only officially supports [RDMA over Thunderbolt 5](https://developer.apple.com/documentation/technotes/tn3205-low-latency-communication-with-rdma-over-thunderbolt), which is available on some Pro/Max/Ultra variants of Apple silicon. The functionality is physically present on the Thunderbolt 4 controller but is intentionally disabled in AppleThunderboltRDMA.kext. This repo explains how to enable RDMA on those Macs at 40Gbps.
 
-Tested on macOS 27.2 (upstream). This fork was tested **on Apple M6 Macs only** (Mac18,5, two Macs joined by one
-Thunderbolt 4 cable), on several macOS builds. The Neural Engine hangs seen during testing turned out to be an Apple
-bug in bonded-only Core AI models, not the RDMA kexts. See [Tested configurations](#tested-configurations) and
+Tested on macOS 27.2 (upstream). This fork was tested on **two M6 Mac minis** (Mac18,5) and an **M1 Max MacBook Pro**
+(MacBookPro18,2), joined by Thunderbolt 4 cables, on several macOS builds. M1-family Macs need the single-SID support
+in RDMAEnabler. The Neural Engine hangs seen during testing turned out to be an Apple bug in bonded-only Core AI
+models, not the RDMA kexts. See [Tested configurations](#tested-configurations) and
 [ane-bonded-guard](https://github.com/Anemll/ane-bonded-guard) before relying on the ANE.
 
 > [!WARNING]
@@ -268,14 +269,21 @@ $ ibv_uc_pingpong -d rdma_en1 'fe80::8ad:a6c6:6857:65f6%bridge0' --size=4190208 
 512 iters in 0.47 seconds = 920.83 usec/iter
 ```
 
-**This fork's two TB4 Macs (M6 to M6, macOS 27.3).** These are both TB4 Macs, so both need all three kexts. They
-used a static IPv4 address on each Thunderbolt interface instead of the bridge, and gave the same speeds: 5.41 µs per
-iteration at 128 B, and 37.4 Gbit/s at 4 MB with rx-depth 1. The peer is given as an IPv4 address:
+**This fork's TB4 Macs (macOS 27.3 on the M6 Macs).** TB4 Macs need all three kexts. They used a static IPv4 address
+on each Thunderbolt interface instead of the bridge. `PEER_IP` below is the other Mac's address on that link:
+
+| Link | 128 B latency | 4 MB throughput (rx-depth 1) | 64 KB `--chk` |
+|---|---|---|---|
+| M6 Mac mini to M6 Mac mini | 5.41-5.93 µs | 37.3-37.4 Gbit/s | 28.1 Gbit/s, data OK |
+| M6 Mac mini to M1 Max MacBook Pro | 6.50-6.58 µs | 37.3 Gbit/s | 27.9 Gbit/s, data OK |
 
 ```bash
 ibv_uc_pingpong -d rdma_en2 --size=128 --iters=1000000                 # server
-ibv_uc_pingpong -d rdma_en3 PEER_IP --size=128 --iters=1000000      # client
+ibv_uc_pingpong -d rdma_en3 PEER_IP --size=128 --iters=1000000         # client
 ```
+
+For the 64 KB check, use `--size=65536 --iters=2000 --rx-depth=32 --chk`: with more receives posted, their buffers
+reach 4 MiB and the QP fails to move to RTR.
 
 ## After a macOS update
 
@@ -290,8 +298,24 @@ still there. To restore it:
 
 ## Tested configurations
 
-**Hardware: Apple M6 only** (Mac18,5, Thunderbolt 4). Other TB4 Macs are untested with this fork. The "ANE" column
-is what was observed while the RDMA kexts were loaded. The cause turned out to be unrelated to the kexts (see below).
+**Macs tested with this fork:**
+
+| Mac | Model | Chip | Memory | Port | macOS builds | Notes |
+|---|---|---|---|---|---|---|
+| m6 | Mac mini (Mac18,5) | Apple M6: 12-core CPU, 12-core GPU, dual ANE | 32 GB | TB4 | 27.2 (26B123), 27.3 (26C5035r, 26C5047e) | All three kexts. |
+| m6b | Mac mini (Mac18,5) | Apple M6: 12-core CPU, 12-core GPU, dual ANE | 24 GB | TB4 | 27.2.1 (26B131), 27.3 (26C5047e, 26C5056a) | All three kexts. |
+| M1 Max | MacBook Pro 16-inch, 2021 (MacBookPro18,2) | Apple M1 Max: 10-core CPU, 32-core GPU | 64 GB | TB4 | 27.2.1 (26B131) | RDMAEnabler with single-SID support (below). |
+
+Other TB4 Macs are untested.
+
+**M1-family Macs (single-SID Thunderbolt DART).** Their Thunderbolt DMA translation has a single stream ID and a 32-bit
+address space (the acio node's `iommu-parent` is 4 bytes, against 96 on M6). RDMAEnabler detects this and hooks the
+RDMA verbs there; on M6 it leaves the stock ops alone. A second QP brought up at the same time on the same port
+panicked in IODART on the M1 Max, so on these Macs RDMAEnabler refuses it with `EBUSY`: one active QP per
+Thunderbolt port. `ibv_uc_pingpong` and `bench/tp2` use one QP at a time and work, including repeated connections.
+
+**ANE and RDMA by build.** The "ANE" column is what was observed while the RDMA kexts were loaded. The cause turned
+out to be unrelated to the kexts (see below).
 
 | macOS | Build | Mac | RDMA | ANE observed with the RDMA kexts loaded |
 |---|---|---|---|---|
@@ -299,6 +323,8 @@ is what was observed while the RDMA kexts were loaded. The cause turned out to b
 | 27.3 | 26C5035r | m6 | kexts load | Hung again after reboots. Unloading RDMAEnabler no longer cleared it. |
 | 27.2.1 | 26B131 | m6b | works | Every Core AI ANE call hung, also right after a fresh boot. CoreML and the private ANE API worked at the same time. |
 | 27.3 | **26C5047e** | m6, m6b | works: 5.41 µs at 128 B, 37.4 Gbit/s | Core AI, CoreML and the private ANE API all ran with all three kexts loaded and RDMA active, including every TP2 test (25-26 Nov 2026). |
+| 27.3 | 26C5056a | m6b | works | CoreML (ANE and GPU) and Metal ran with RDMA active in the three-Mac tests (5 Dec 2026). |
+| 27.2.1 | 26B131 | M1 Max | works (single-SID RDMAEnabler): 6.5 µs at 128 B, 37.3 Gbit/s | CoreML on its ANE and Metal on its GPU ran in the three-Mac tests (5 Dec 2026). |
 
 Use 26C5047e or later for RDMA. After every macOS update, run `./rdma-setup.sh verify` (an update can rebuild the
 AuxKC from the old staged kexts) and run something on the ANE.
@@ -360,8 +386,9 @@ These are behaviours of Apple's `librdma` (unreliable-connected queue pairs) ove
 ## Benchmarks: ANE tensor parallel over RDMA
 
 [`bench/tp2/TP2_RESULTS.md`](bench/tp2/TP2_RESULTS.md) splits one transformer MLP across the Neural Engines of two M6
-Macs: each Mac runs half, and the halves are summed over RDMA. Speedup is the full MLP on one Mac divided by one TP2
-step:
+Macs: each Mac runs half, and the halves are summed over RDMA. It also has a three-Mac run (M1 Max MacBook Pro and
+both M6 Mac minis) on the GPUs through Metal, in fp16, int8 and MXFP4. Speedup is the full MLP on one Mac divided by
+one TP2 step:
 
 | MLP (one layer) | Weights | T=1 (decode) | T=64 |
 |---|---|---|---|
