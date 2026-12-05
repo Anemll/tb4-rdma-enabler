@@ -187,6 +187,11 @@ not exist. `kmutil inspect` shows the collection that actually booted.
 
 ### 4. Verify
 
+> [!NOTE]
+> The first time two Macs are cabled together, macOS shows a popup asking whether to allow the connected device.
+> Click **Allow**; the connection needs this authorization. Check both Macs for the popup. On Mac laptops,
+> System Settings › Privacy & Security › "Allow accessories to connect" controls when macOS asks.
+
 Connect a Thunderbolt 5 cable between two Macs (a Thunderbolt 4 cable works too). `ibv_devinfo -v` will report the unconnected ports as having `8X` and `10.0 Gbps`, but the connected ones will correctly report 40Gbps:
 
 ```console
