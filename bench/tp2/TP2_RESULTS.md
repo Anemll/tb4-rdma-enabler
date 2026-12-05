@@ -131,6 +131,57 @@ matches Core AI at decode but is 8-15% slower at T=64 on m6. m6b's CoreML at T=6
 At T=1 the two all-reduces give the same step time even though JACCL's all-reduce takes half as long: the two shards
 finish about 10 us apart, and that wait hides the difference.
 
+### TP3 star: M1 Max + m6 + m6b on Metal GPUs, Qwen3.8-27B MLP size (5 Dec 2026)
+
+Three Macs cabled in a line, M1 Max = m6 = m6b, run as a star around m6 (`tp2_mlp -S`). The M1 Max
+(MacBookPro18,2, 32-core GPU, 64 GB) runs the RDMAEnabler single-SID build. Split: M1 Max F rows 0-8703 (half), m6
+8704-13055, m6b 13056-17407 (a quarter each). Each leaf sends its partial to m6, which sums the three and sends the
+total back. Every node runs on its GPU through `metal_backend.mm` (`-B metal`; no CoreML, no model files).
+Decode, T=1, 1000 iterations. m6 had Low Power Mode on (`pmset lowpowermode 1`), which slows it and makes it noisy.
+
+**Read ceilings** (a pure-read Metal kernel, uint4 loads over 1 GB): M1 Max 360 GB/s (rated 409.6), M6 156 GB/s.
+
+**One Mac, full MLP.** Actual GB/s = bytes of weights and block scales read per call / time. GPU = command-buffer GPU
+time; per call = wall clock, including about 250 us (M1 Max) or 175 us (M6) to submit and wait.
+
+| Mac | fp16 (535 MB), GPU / per call | int8 (284 MB) | MXFP4 (142 MB) |
+|---|---|---|---|
+| M1 Max | 1497 us: **357** / 304 GB/s | 808 us: **351** / 271 | 485 us: 293 / 195 |
+| m6b | 3508 us: **152** / 145 | 1960 us: 145 / 133 | 920 us: **154** / 128 |
+| m6 (Low Power Mode) | 3883 us: 138 / 129 | 2400 us: 118 / 108 | 1433 us: 99 / 86 |
+
+For comparison, llama.cpp's Apple Silicon table (discussion #4167, LLaMA 7B, M1 Max 32-core) works out to 310 GB/s at
+F16, 288 at Q8_0 and 234 at Q4_0 per generated token, and every Max chip there reaches 78-85% of its rated bandwidth
+at F16. The fp16 and int8 kernels here are at 98-99% of the measured read ceiling. MXFP4 on the M1 Max is limited by
+the nibble decode (a 256-entry table per threadgroup took it from 173 to 293 GB/s).
+
+**TP3 step at T=1** (actual GB/s per node: GPU / per call; all nodes = weight bytes per step / step time):
+
+| Weights | M1 Max (half) | m6 (quarter) | m6b (quarter) | Step | All nodes |
+|---|---|---|---|---|---|
+| fp16 | 350 / 265 | 146 / 121 | 151 / 126 | **1163 us** | 460 GB/s |
+| int8 | 344 / 216 | 141 / 102 | 145 / 104 | **754 us** | 377 GB/s |
+| MXFP4 | 272 / 141 | 121 / 77 | 145 / 88 | **526 us** | 270 GB/s |
+
+The star all-reduce took 18-24 us. The sum of the shards matched the full MLP in every format (rel RMS 3.4-3.5e-4).
+Against fp16, int8's output differs by 0.66% rel RMS and MXFP4's by 17.9%. A numpy model of the same MXFP4 rule gives
+18.6%: that is plain round-to-nearest MXFP4 on random weights, not a kernel error.
+
+The fixed submit-and-wait cost does not shrink with the weights, so it limits the cluster: an MXFP4 step is 526 us
+while the GPUs work 245-293 us of it. `TP2_MTL_SYNC=event` (the CPU spins on a shared event the GPU signals) cut a lone
+small call from 298 to 161 us on the M1 Max and from 226 to 84 us on M6, but made the TP3 step slower.
+
+Other results from the same session:
+- **Larger T:** fp16 TP3 on Metal took 1176 / 1648 / 3571 us at T = 1 / 8 / 64. At T=64 the M1 Max's half is the
+  bottleneck (3.17 ms against 1.36 ms for m6b's quarter): that size is compute-bound, where the M1 Max GPU is weaker.
+- **Best Metal path per GPU for T > 1:** M1 Max `TP2_MTL_PATH=mm` (8x8 SIMD-group matrix tiles: 2289 / 6177 us for
+  the full MLP at T = 8 / 64); M6 the default (GEMV-style up to T=16, MPS above: 4298 / 4688 us on m6b).
+- **CoreML instead of Metal:** CoreML-GPU on all three gave 1380 / 2585 / 4072 us at T = 1 / 8 / 64. At Llama size the
+  M1 Max's ANE ran its half at only 51 GB/s (3.46 ms), so with the M1 Max on its ANE the TP3 step was slower than m6
+  alone (0.77x).
+- **Llama-3-8B size, CoreML on the ANE (m6, m6b) and GPU (M1 Max):** 896 us at T=1, 1.52x faster than TP2 m6-m6b
+  measured the same day (1358 us).
+
 ## Findings and gotchas, in more detail
 
 ### Apple `librdma` (UC queue pairs), found while writing the ibverbs path
@@ -360,12 +411,14 @@ Code is in `bench/tp2/` of tb4-rdma-enabler:
 
 | File | What it is |
 |---|---|
-| `tp2_mlp.c` | Driver. TP2 node (`-r 0/1`), local timing (`-l`), all-reduce only (`-a`). Backends `-B coreai` (default) or `-B coreml`; all-reduce `-R ibv` (default) or `-R jaccl`; `-H` hidden size; `-e d1,d8,p64`; `-n` iterations. `TP2_COMPUTE=1/2` selects GPU or CPU. |
+| `tp2_mlp.c` | Driver. TP2 node (`-r 0/1`), local timing (`-l`; with `-f REF` it also compares outputs), all-reduce only (`-a`), star TP over 3+ Macs (`-S`: hub `-r 0 -d DEV1,DEV2 -p IP1,IP2`, leaves `-r 1`, `-r 2`, ...). Backends `-B coreai` (default), `-B coreml` or `-B metal`; all-reduce `-R ibv` (default) or `-R jaccl`; `-H` hidden size; `-e d1,d8,p64`; `-n` iterations. `TP2_COMPUTE=1/2` selects GPU or CPU for Core AI / CoreML. |
 | `coreml_backend.m` | CoreML backend: reused input, preallocated `outputBackings`. |
+| `metal_backend.mm` | Metal GPU backend (`-B metal`). `-m` / `-f` are shard specs `F:a:b[:f16\|i8\|mxfp4]` (rows a..b-1 of F); the weights are generated on the GPU from a hash, so shards are exact slices of one MLP. fp16 for any T; int8 and MXFP4 for T=1. Env `TP2_MTL_PATH=gemv\|mm\|mps` (T > 1), `TP2_MTL_RPS` (rows per SIMD group), `TP2_MTL_FP4=lut\|bits`, `TP2_MTL_SYNC=event`. Prints actual GB/s. |
+| `stubs.c` | Stand-ins for the Core AI bridge (`-DSTUB_COREAI`), JACCL (`-DSTUB_JACCL`) or CoreML (`-DSTUB_COREML`) on Macs that can't build them. |
 | `jaccl_backend.cpp` | C ABI over Apple JACCL (`libjaccl.dylib` from the MLX 0.32.5 wheel). |
 | `build_mlp.py` | fp16 Core AI packages: full, tp0 and tp1 at T = 1, 8, 64. Env `HID` / `FFN`. |
 | `build_mlp_vq.py` | VQ Core AI packages through forge's exact-LUT palettizer (`KNOWN_LUTS`). Env `VQ=4x64` or `2x64`, `HID`, `FFN`, `FORGE_DIR` (anemll-forge checkout). |
-| `build_mlp_coreml.py` | CoreML `.mlmodelc` versions; `LABELS=tp1` builds one label only. |
+| `build_mlp_coreml.py` | CoreML `.mlmodelc` versions; `LABELS=tp1` builds one label only; `SHARDS=label:f0:f1,...` builds uneven shards; env `HID` / `FFN`. |
 | `Makefile` | Builds the bridge (`libcoreai_bridge.dylib` from forge's `CoreAIBridge.swift`), the driver and the JACCL shim. Build on each Mac with its own toolchain. |
 
 **Environments**
@@ -414,3 +467,20 @@ bench/tp2/build/tp2_mlp -B coreai -H 5120 -r 0 -d rdma_en3 -p 10.1.12.62 \
   `MLX_IBV_DEVICES=$HOME/mlx_jaccl/devices.json`. The device file holds `[[null,"rdma_en3"],["rdma_en2",null]]`.
 - **All-reduce only:** replace `-m` / `-f` with `-a -H 5120 -e 1,2,4,8,16,32,64`.
 - **Local timing:** `build/tp2_mlp -l -H 5120 -m PKG -e d1,d8,p64`.
+
+**Run TP3 (star, Metal)**
+
+Start the leaves first. The TCP side channel uses LAN addresses, because on m6 all of 10.1.12.x routes out of one
+Thunderbolt port. On an M1 Max whose Xcode is older than its CommandLineTools SDK, compile with the Xcode sysroot, the
+CLT headers and a `librdma.tbd` with the `arm64e.x1` targets removed, and link `stubs.c` built with
+`-DSTUB_COREAI -DSTUB_JACCL`.
+
+```sh
+# M1 Max (leaf 1, half; TP2_MTL_PATH=mm only matters for T > 1)
+TP2_MTL_PATH=mm build/tp2_mlp -S -r 1 -d rdma_en3 -B metal -H 5120 -e d1 -m 17408:0:8704:mxfp4 -n 1000
+# m6b (leaf 2, quarter)
+build/tp2_mlp -S -r 2 -d rdma_en2 -B metal -H 5120 -e d1 -m 17408:13056:17408:mxfp4 -n 1000
+# m6 (hub, quarter; checks the sum against the full MLP)
+build/tp2_mlp -S -r 0 -d rdma_en2,rdma_en7 -p M1MAX_LAN_IP,M6B_LAN_IP -B metal -H 5120 -e d1 \
+  -m 17408:8704:13056:mxfp4 -f 17408:0:17408:mxfp4 -n 1000
+```
